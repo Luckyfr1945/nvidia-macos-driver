@@ -1745,6 +1745,23 @@ static nvk_buffer g_bpark[NVMTL_BUFPARK_N];
 static unsigned g_bpark_n;
 static uint64_t g_bpark_bytes;
 static _Atomic uint64_t g_bpark_parked, g_bpark_reused, g_bpark_evicted, g_bpark_drained;
+static uint64_t bpark_max_bytes(void)
+{
+    static uint64_t cap = 0;
+    if (!cap) {
+        const char *e = getenv("NVMTL_BUFPARK_MB");
+        if (e && *e) {
+            cap = strtoull(e, NULL, 10) << 20;
+        } else {
+            uint64_t ram = 0; size_t rn = sizeof ram;
+            if (sysctlbyname("hw.memsize", &ram, &rn, NULL, 0) == 0 && ram > 0 && ram <= (16ull << 30))
+                cap = 256ull << 20;   /* keep wired buffer parking lean (256 MiB) on <= 16 GiB systems */
+            else
+                cap = NVMTL_BUFPARK_BYTES;
+        }
+    }
+    return cap;
+}
 static int bpark_on(void)
 {
     static int on = -1;
@@ -8702,14 +8719,16 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
 void nvmtl_vk_buffer_retire(nvk_buffer *b)
 {
     if (g_state != 1 || !b || !b->buf) return;
-    if (!bpark_on() || b->pool || b->placed || b->imported || b->moff || !b->mem || !b->alloc || b->alloc > NVMTL_BUFPARK_MAX1) {
+    const uint64_t park_cap = bpark_max_bytes();
+    const uint64_t park_max1 = park_cap < NVMTL_BUFPARK_MAX1 ? park_cap / 2 : NVMTL_BUFPARK_MAX1;
+    if (!bpark_on() || b->pool || b->placed || b->imported || b->moff || !b->mem || !b->alloc || !park_cap || b->alloc > park_max1) {
         nvmtl_vk_buffer_destroy(b); return; }
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b->size;
     nvk_buffer ev[NVMTL_BUFPARK_N + 1]; unsigned nev = 0;
     pthread_mutex_lock(&g_bpark_lock);
     const uint64_t pnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    while (g_bpark_n && (g_bpark_n >= NVMTL_BUFPARK_N || g_bpark_bytes + b->alloc > NVMTL_BUFPARK_BYTES
+    while (g_bpark_n && (g_bpark_n >= NVMTL_BUFPARK_N || g_bpark_bytes + b->alloc > park_cap
                          || pnow - g_bpark[0].parked_ns > NVMTL_BUFPARK_AGE_NS)) {
         ev[nev++] = g_bpark[0]; g_bpark_bytes -= g_bpark[0].alloc;
         memmove(&g_bpark[0], &g_bpark[1], (g_bpark_n - 1) * sizeof g_bpark[0]); g_bpark_n--; }

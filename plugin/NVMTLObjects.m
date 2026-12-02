@@ -7592,6 +7592,7 @@ static void nvmtl_late_present(void) {
                       100.0 * (double)dwns / (double)(now - t), (unsigned long long)dwaits,
                       dwaits ? (double)dwns / (double)dwaits / 1e6 : 0.0,
                       dn ? (double)dwaits / (double)dn : 0.0);
+#if !NVMTL_RELEASE
                 {
                     static FILE *ff; static long fbytes;
                     if (!ff) { char fp[512]; const char *td = getenv("TMPDIR"); snprintf(fp, sizeof fp, "%s/nvmtl-fps-%d.log", td && *td ? td : "/tmp", (int)getpid()); ff = fopen(fp, "a"); }
@@ -7602,6 +7603,7 @@ static void nvmtl_late_present(void) {
                         fflush(ff);
                     }
                 }
+#endif
                 if (dn) {   // barrier census over the same window: which site asked for each full barrier (nvmtl_vk.c g_bars)
                     static uint64_t lastb[16]; uint64_t bnow[16]; double b[16]; nvmtl_vk_bar_counts(bnow);
                     for (int q = 0; q < 16; q++) b[q] = (double)(bnow[q] - lastb[q]) / dn;

@@ -753,22 +753,30 @@ static bool nvmtl_process_is_allowed(void)
     FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
     if (!f) f = fopen("/Library/Extensions/nvmtl-allow.txt", "r");
     if (!f) { nvlog("  no allow-list readable from this process: no device for %s (cannot read nvmtl-allow.txt)", me); return false; }
-    char line[256]; bool ok = false;
+    char line[256]; bool ok = false, denied = false, armedRefused = false;
     while (fgets(line, sizeof line, f)) {
         char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
         char *p = line; while (*p == ' ' || *p == '\t') p++;
         if (!*p || *p == '#') continue;
-        if (*p == '-') { p++; while (*p == ' ' || *p == '\t') p++; if (!strcmp(p, me)) { nvlog("  denied by list: no device for %s", me); fclose(f); return false; } continue; }
+        if (*p == '-') {
+            p++; while (*p == ' ' || *p == '\t') p++;
+            if (!strcmp(p, me)) { denied = true; break; }
+            continue;
+        }
         bool armedOnly = false;
         if (*p == '!') { armedOnly = true; p++; while (*p == ' ' || *p == '\t') p++; }
         if (strcmp(p, "*") && strcmp(p, me)) continue;
         if (armedOnly && !nvmtl_accel_armed()) {
             nvlog("  '%s' is armed-only and debug.nvaccelfb reads 0 -- no device (arm it with sysctl -w debug.nvaccelfb=1)", me);
-            break;
+            armedRefused = true;
+            ok = false;
+            continue;
         }
-        ok = true; break;
+        if (!armedRefused) ok = true;
     }
     fclose(f);
+    if (denied) { nvlog("  denied by list: no device for %s", me); return false; }
+    if (armedRefused) return false;
     if (ok) nvlog("  allow-listed: %s", me);
     // a list that was read but grants nothing to this process said so nowhere, so a field log showed only the final
     // refusal and could not tell an empty or replaced list from a deny rule

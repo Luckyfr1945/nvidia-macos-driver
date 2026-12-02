@@ -1476,8 +1476,18 @@ bool NVRMNVDAFramebuffer::kapiInit()
     // rasters flood the mode table, which is why a second high-refresh display came up at 60/75 Hz or
     // black on some boots and correctly on others. Ties keep the higher pixel clock so the boot mode is
     // the native raster's top rate.
-    bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;
-    if (!fDpyLost) {
+    // Offline hot-plug standby: synthesize a standard CEA-861 1920x1080@60 placeholder timing so macOS
+    // opens the framebuffer cleanly; the real monitor's preferred mode is selected when a cable is plugged in.
+    if (fDpyLost) {
+        nvu_zero(&fMode, sizeof fMode);
+        fMode.timings.pixelClockHz = 148500000;
+        fMode.timings.hVisible = 1920; fMode.timings.hSyncStart = 2008; fMode.timings.hSyncEnd = 2052; fMode.timings.hTotal = 2200;
+        fMode.timings.vVisible = 1080; fMode.timings.vSyncStart = 1084; fMode.timings.vSyncEnd = 1089; fMode.timings.vTotal = 1125;
+        fMode.timings.refreshRate = 60000;
+        fMode.timings.flags.hSyncPos = 1; fMode.timings.flags.vSyncPos = 1;
+        fKmsMode = fMode; fHaveKmsMode = false;
+    } else {
+        bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;
         for (NvU32 i = 0; i < 256; i++) {
             struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
             int r = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &preferred);
@@ -1494,20 +1504,10 @@ bool NVRMNVDAFramebuffer::kapiInit()
                 fMode = m; bestArea = area; bestClock = m.timings.pixelClockHz; have = true;
             }
         }
-    } else {
-        // Offline hot-plug standby: synthesize a standard CEA-861 1920x1080@60 placeholder timing so macOS
-        // opens the framebuffer cleanly; the real monitor's preferred mode is selected when a cable is plugged in.
-        nvu_zero(&fMode, sizeof fMode);
-        fMode.timings.pixelClockHz = 148500000;
-        fMode.timings.hVisible = 1920; fMode.timings.hSyncStart = 2008; fMode.timings.hSyncEnd = 2052; fMode.timings.hTotal = 2200;
-        fMode.timings.vVisible = 1080; fMode.timings.vSyncStart = 1084; fMode.timings.vSyncEnd = 1089; fMode.timings.vTotal = 1125;
-        fMode.timings.refreshRate = 60000;
-        fMode.timings.flags.hSyncPos = 1; fMode.timings.flags.vSyncPos = 1;
-        have = true;
+        if (!have) { FBLOG("no valid mode"); return false; }
+        if (gBootHead < 0 && fIndex == 0) fBootConsole = true;
+        fKmsMode = fMode; fHaveKmsMode = true;
     }
-    if (!have) { FBLOG("no valid mode"); return false; }
-    if (gBootHead < 0 && fIndex == 0) fBootConsole = true;
-    fKmsMode = fMode; fHaveKmsMode = !fDpyLost;
     if (gBootHead >= 0 && fDisplay == gBootDpy && (int)fHead == gBootHead &&
         nvrmKmsRasterValid(gBootMode.timings.hVisible, gBootMode.timings.vVisible)) {
         // the fallback for a refused firmware timing must be the same raster (it scans out the same surface): the
@@ -2635,7 +2635,8 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
             return NV_TRUE;
         }
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - submit0, &ns);
-        if (ns / 1000 >= (frame ? kFlipStuckUs : kFlipStuckUs * 10)) break;
+        const uint64_t stuckUs = (!frame && flipWaitUs() * 3 > kFlipStuckUs) ? flipWaitUs() * 3 : kFlipStuckUs;
+        if (ns / 1000 >= stuckUs) break;
     }
     flipFaultLog("submitted completion unavailable");
     fSubmissionFaulted = true; return NV_FALSE;
@@ -3394,6 +3395,13 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
           (unsigned long long)(fBarLen >> 20), (unsigned long long)fBar1Base,
           (unsigned long long)(nvrmVramBudget(fBarLen) >> 20));
     if (fIndex == 0 && gFB != this) { retain(); gFB = this; }
+    if (fIndex == 0) {
+        int fl = -1;
+        if (PE_parse_boot_argn("nvfbfliplatch", &fl, sizeof fl) && fl >= 0 && fl <= 2) {
+            gFlipLatch = fl;
+            FBLOG("flip latch mode %d from boot-arg nvfbfliplatch", gFlipLatch);
+        }
+    }
     if (fIndex == 0 && !gHotplug) gHotplug = nvrmfbCall(hotplugFire, nullptr);
     if (fIndex == 0 && gHotplug && !gHotplugPoll) {
         UInt32 sec = 0;
@@ -5600,7 +5608,6 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
     if (awake) {
         // fHeadSlept is set by display sleep (DPMS) and by a GPU standby, so it is honoured with -nvrmnodpms too.
         if (!fHeadSlept) return true;
-        if (fDpyLost) { fHeadSlept = false; return true; }
         // On a system wake this framebuffer and NVRM are both power children of the GPU's PCI device and macOS may
         // wake either first: while NVRM has not resumed the GPU, never push to NVKMS here.
         // NVRM's "NVRMGpuPower" 1 lights the head once the GPU is back.
