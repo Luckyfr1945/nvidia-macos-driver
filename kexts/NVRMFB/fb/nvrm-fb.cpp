@@ -710,7 +710,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // it as soon as the handler arrives (see connectNotifyFire).
     volatile SInt32 fConnectOwed = 0;
     bool fEdidSwapped = false;
+    bool fNeedsModePick = false;
+    unsigned fEdidRetry = 0;
     void adoptSwappedDisplay();
+    void syncModeForDisplay();
+    void disconnectCleanup();
     void takeEdid(const NvU8 *src, NvU32 size);
     void clearDisplayAudioProperties();
     void publishDisplayAudioProperties();
@@ -1318,6 +1322,34 @@ bool NVRMNVDAFramebuffer::kapiInit()
             r->edidSize = dd->edid.bufferSize > sizeof r->edid ? (NvU32)sizeof r->edid : dd->edid.bufferSize;
             nvu_copy(r->edid, dd->edid.buffer, r->edidSize);
         }
+        // Pre-register disconnected external connectors as offline standby framebuffers at boot so WindowServer
+        // opens them and registers kIOFBConnectInterruptType upfront, enabling plug-and-play without a restart.
+        // Opt-out via boot-arg nvfbpreopen=0. Only runs when at least one display is already connected so
+        // headless / iGPU-proxy boots keep gNDpy == 0.
+        UInt32 preopen = 1; PE_parse_boot_argn("nvfbpreopen", &preopen, sizeof preopen);
+        if (preopen && gNDpy > 0) {
+            int maxPre = (int)fNumHeads;
+            int wantHeads = 1;
+            if (PE_parse_boot_argn("nvfbheads", &wantHeads, sizeof wantHeads) && wantHeads >= 1 && wantHeads < maxPre)
+                maxPre = wantHeads;
+            if (maxPre > (int)(sizeof gDpy / sizeof gDpy[0])) maxPre = (int)(sizeof gDpy / sizeof gDpy[0]);
+            for (NvU32 i = 0; i < n && gNDpy < maxPre; i++) {
+                bool listed = false;
+                for (int k = 0; k < gNDpy; k++) if (gDpy[k].handle == handles[i]) { listed = true; break; }
+                if (listed) continue;
+                struct NvKmsKapiStaticDisplayInfo si = {};
+                if (!fKms->getStaticDisplayInfo(fDev, handles[i], &si)) continue;
+                if (!si.headMask || si.isDpMST || si.internal) continue;
+                struct nvrm_dpy_rec *r = &gDpy[gNDpy++];
+                nvu_zero(r, sizeof *r);
+                r->connected = NV_FALSE; r->mst = si.isDpMST; r->vrr = NV_FALSE;
+                r->handle = handles[i]; r->connector = si.connectorHandle; r->headMask = si.headMask; r->internal = NV_FALSE;
+                r->hdaConnectorType = nvrmQueryHdaConnectorType(fKms, fDev, si.connectorHandle);
+                r->edidSize = 0;
+                FBLOG("dpy %u/%u 0x%x: pre-registered offline for hot-plug (connector 0x%x headMask 0x%x) -> index %d",
+                      i, n, handles[i], (unsigned)si.connectorHandle, (unsigned)si.headMask, gNDpy - 1);
+            }
+        }
         IOFree(dd, sizeof *dd);
         if (getProvider()) getProvider()->setProperty("connected-displays", (unsigned long long)gNDpy, 32);
         FBLOG("ENUMERATED: %d connected display(s) of %u handle(s), %u heads available",
@@ -1344,6 +1376,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
         int matches = 0; NvKmsKapiDisplay hit = 0;
         for (int pass = 0; pass < 2 && matches == 0 && rr == kIOReturnSuccess; pass++) {
             for (int k = 0; k < gNDpy; k++) {
+                if (!gDpy[k].connected) continue;
                 bool m1 = false;
                 for (NvU32 i = 0; i < 256 && !m1; i++) {
                     struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, pref = NV_FALSE;
@@ -1403,11 +1436,18 @@ bool NVRMNVDAFramebuffer::kapiInit()
     {
         struct nvrm_dpy_rec *r = &gDpy[fIndex];
         fDisplay = r->handle; fConnector = r->connector; fInternal = r->internal; fVrrSupported = r->vrr && vrrAllowed();
+        fDpyLost = !r->connected;
+        fNeedsModePick = fDpyLost;
         if (fInternal) FBLOG("fb%u: display 0x%x is internal -- reporting kIOConnectionBuiltIn", fIndex, fDisplay);
-        takeEdid(r->edid, r->edidSize);
-        FBLOG("fb%u: EDID %u B, panel %ux%u mm (imageWidth/imageHeight)", fIndex, (unsigned)fEdidSize,
-              (unsigned)fEdidMmW, (unsigned)fEdidMmH);
-        publishDisplayAudioProperties();
+        if (!fDpyLost) {
+            takeEdid(r->edid, r->edidSize);
+            FBLOG("fb%u: EDID %u B, panel %ux%u mm (imageWidth/imageHeight)", fIndex, (unsigned)fEdidSize,
+                  (unsigned)fEdidMmW, (unsigned)fEdidMmH);
+            publishDisplayAudioProperties();
+        } else {
+            fEdidSize = 0;
+            FBLOG("fb%u: display 0x%x starting in offline hot-plug standby (no monitor attached yet)", fIndex, fDisplay);
+        }
         NvU32 avail = r->headMask & ~gHeadsTaken;
         if (gBootHead >= 0) {
             if (fDisplay == gBootDpy && (avail & (1u << gBootHead))) avail = 1u << gBootHead;
@@ -1437,25 +1477,37 @@ bool NVRMNVDAFramebuffer::kapiInit()
     // black on some boots and correctly on others. Ties keep the higher pixel clock so the boot mode is
     // the native raster's top rate.
     bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;
-    for (NvU32 i = 0; i < 256; i++) {
-        struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
-        int r = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &preferred);
-        if (r < 0) break;
-        if (r == 0 || !valid) continue;
-        if (!nvrmKmsRasterValid(m.timings.hVisible, m.timings.vVisible)) {
-            FBLOG("skip mode %u with raster %ux%u outside NVKMS layer range", i,
-                  m.timings.hVisible, m.timings.vVisible);
-            continue;
+    if (!fDpyLost) {
+        for (NvU32 i = 0; i < 256; i++) {
+            struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
+            int r = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &preferred);
+            if (r < 0) break;
+            if (r == 0 || !valid) continue;
+            if (!nvrmKmsRasterValid(m.timings.hVisible, m.timings.vVisible)) {
+                FBLOG("skip mode %u with raster %ux%u outside NVKMS layer range", i,
+                      m.timings.hVisible, m.timings.vVisible);
+                continue;
+            }
+            if (preferred) { fMode = m; have = true; break; }
+            const NvU64 area = (NvU64)m.timings.hVisible * m.timings.vVisible;
+            if (!have || area > bestArea || (area == bestArea && m.timings.pixelClockHz > bestClock)) {
+                fMode = m; bestArea = area; bestClock = m.timings.pixelClockHz; have = true;
+            }
         }
-        if (preferred) { fMode = m; have = true; break; }
-        const NvU64 area = (NvU64)m.timings.hVisible * m.timings.vVisible;
-        if (!have || area > bestArea || (area == bestArea && m.timings.pixelClockHz > bestClock)) {
-            fMode = m; bestArea = area; bestClock = m.timings.pixelClockHz; have = true;
-        }
+    } else {
+        // Offline hot-plug standby: synthesize a standard CEA-861 1920x1080@60 placeholder timing so macOS
+        // opens the framebuffer cleanly; the real monitor's preferred mode is selected when a cable is plugged in.
+        nvu_zero(&fMode, sizeof fMode);
+        fMode.timings.pixelClockHz = 148500000;
+        fMode.timings.hVisible = 1920; fMode.timings.hSyncStart = 2008; fMode.timings.hSyncEnd = 2052; fMode.timings.hTotal = 2200;
+        fMode.timings.vVisible = 1080; fMode.timings.vSyncStart = 1084; fMode.timings.vSyncEnd = 1089; fMode.timings.vTotal = 1125;
+        fMode.timings.refreshRate = 60000;
+        fMode.timings.flags.hSyncPos = 1; fMode.timings.flags.vSyncPos = 1;
+        have = true;
     }
     if (!have) { FBLOG("no valid mode"); return false; }
     if (gBootHead < 0 && fIndex == 0) fBootConsole = true;
-    fKmsMode = fMode; fHaveKmsMode = true;
+    fKmsMode = fMode; fHaveKmsMode = !fDpyLost;
     if (gBootHead >= 0 && fDisplay == gBootDpy && (int)fHead == gBootHead &&
         nvrmKmsRasterValid(gBootMode.timings.hVisible, gBootMode.timings.vVisible)) {
         // the fallback for a refused firmware timing must be the same raster (it scans out the same surface): the
@@ -1496,7 +1548,15 @@ bool NVRMNVDAFramebuffer::kapiInit()
     fSize = ((NvU64)fPitch * fH + 0xffff) & ~0xffffull;
     {
         fBootMode = fMode; fBootW = fW; fBootH = fH; fBootPitch = fPitch; fRasterW = fW; fRasterH = fH; fPitchAlign = pitchAlign;
-        computeScanoutCaps(pitchAlign);
+        if (fDpyLost) {
+            // Reserve 4096x2160 (~34.6 MB) for offline ports so hot-plugging any 1080p/1440p/4K UHD/DCI 4K display
+            // works immediately at native resolution without wasting 128 MB per idle port under nvfbhidpi=1.
+            fScalerMaxW = 4096; fScalerMaxH = 2160; fRasterMaxW = 4096;
+            fAllocSize = nvrmfb_scanout_bytes(4096, 2160, pitchAlign);
+            fModesAllocSize = fAllocSize;
+        } else {
+            computeScanoutCaps(pitchAlign);
+        }
         FBLOG("fbmodes: boot raster %ux%u pitch %u; scanout allocation sized for %ux%u (%llu KB, boot needs %llu KB)",
               fW, fH, fPitch, fScalerMaxW, fScalerMaxH, fAllocSize / 1024, fSize / 1024);
     }
@@ -1925,17 +1985,122 @@ void NVRMNVDAFramebuffer::adoptSwappedDisplay()
     publishDisplayAudioProperties();
     const NvU64 keepAlloc = fAllocSize;
     const NvU32 oldW = fScalerMaxW, oldH = fScalerMaxH;
+    NvU32 natW = 0, natH = 0;
+    if (fKms && fDev && fDisplay) {
+        for (NvU32 i = 0; i < 256; i++) {
+            struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, pref = NV_FALSE;
+            int mr = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &pref);
+            if (mr < 0) break;
+            if (mr == 0 || !valid) continue;
+            const struct NvKmsKapiDisplayModeTimings &k = m.timings;
+            if (k.flags.interlaced || k.flags.doubleScan || !k.pixelClockHz) continue;
+            if (k.hVisible > natW) natW = k.hVisible;
+            if (k.vVisible > natH) natH = k.vVisible;
+        }
+        if (natW > 7680) natW = 7680;
+        if (natH > 4320) natH = 4320;
+    }
     computeScanoutCaps(fPitchAlign);
     // the new monitor keeps its own ceilings when its largest desktop fits in the memory this start really allocated
-    const bool short_ = !nvrmfb_scanout_fits(fScalerMaxW, fScalerMaxH, fPitchAlign, fMemBytes);
+    bool short_ = !nvrmfb_scanout_fits(fScalerMaxW, fScalerMaxH, fPitchAlign, fMemBytes);
     fAllocSize = keepAlloc;
-    // ceilings past the allocation would let a desktop scan out beyond the end of its memory: keep the ones that fit
-    if (short_) { fScalerMaxW = oldW; fScalerMaxH = oldH; fRasterMaxW = oldW; }
+    // ceilings past the allocation would let a desktop scan out beyond the end of its memory: try the native raster
+    // before falling back to the previous ceilings so a 4K display on an offline port still runs at native 4K
+    if (short_) {
+        if (natW && natH && nvrmfb_scanout_fits(natW, natH, fPitchAlign, fMemBytes)) {
+            fScalerMaxW = natW; fScalerMaxH = natH; fRasterMaxW = natW;
+            short_ = false;
+        } else {
+            fScalerMaxW = oldW; fScalerMaxH = oldH; fRasterMaxW = oldW;
+        }
+    }
     fEdidHits = 0;
+    publishTimingCaps();
     FBLOG("fb%u: adopted the new monitor's EDID (%u B, panel %ux%u mm); ceilings %ux%u -> %ux%u%s", fIndex,
           (unsigned)fEdidSize, (unsigned)fEdidMmW, (unsigned)fEdidMmH, (unsigned)oldW, (unsigned)oldH,
           (unsigned)fScalerMaxW, (unsigned)fScalerMaxH,
           short_ ? "; its largest modes need more scanout memory than this start reserved - full size after a restart" : "");
+}
+void NVRMNVDAFramebuffer::syncModeForDisplay()
+{
+    NVRMDisplayGate gate; if (!gate.valid()) return;
+    if (!fKms || !fDev || !fDisplay || !fMem) return;
+    fSubmissionFaulted = false;
+    fSubmissionSeen = false;
+    const bool curFits = nvrmfb_scanout_fits(fW, fH, fPitchAlign, fMemBytes);
+    const bool curValid = !fNeedsModePick && fModeSet && curFits && fKms->validateDisplayMode(fDev, fDisplay, &fMode);
+    if (curValid) return;
+    struct NvKmsKapiDisplayMode best = {};
+    bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;
+    for (NvU32 i = 0; i < 256; i++) {
+        struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, pref = NV_FALSE;
+        int r = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &pref);
+        if (r < 0) break;
+        if (r == 0 || !valid) continue;
+        const struct NvKmsKapiDisplayModeTimings &k = m.timings;
+        if (k.flags.interlaced || k.flags.doubleScan || !k.pixelClockHz) continue;
+        if (!nvrmKmsRasterValid(k.hVisible, k.vVisible)) continue;
+        if (!nvrmfb_scanout_fits(k.hVisible, k.vVisible, fPitchAlign, fMemBytes)) continue;
+        if (!fKms->validateDisplayMode(fDev, fDisplay, &m)) continue;
+        if (pref) { best = m; have = true; break; }
+        const NvU64 area = (NvU64)k.hVisible * k.vVisible;
+        if (!have || area > bestArea || (area == bestArea && k.pixelClockHz > bestClock)) {
+            best = m; bestArea = area; bestClock = k.pixelClockHz; have = true;
+        }
+    }
+    if (!have) {
+        FBLOG("fb%u: hot-plug mode pick found no validated mode fitting %llu KB scanout; keeping %ux%u",
+              fIndex, (unsigned long long)(fMemBytes / 1024), fW, fH);
+        return;
+    }
+    const NvU32 nw = best.timings.hVisible, nh = best.timings.vVisible;
+    NvU32 npitch = 0;
+    if (!nvrmCheckedPitch(nw, fPitchAlign, &npitch)) return;
+    const NvU64 nsize = ((NvU64)npitch * nh + 0xffff) & ~0xffffull;
+    if (nsize > fMemBytes) return;
+    struct NvKmsKapiSurface *ns = fSurf;
+    if (!fSurf || nw != fW || nh != fH || npitch != fPitch || fScan30) {
+        struct NvKmsKapiCreateSurfaceParams sp = {};
+        sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = npitch;
+        sp.width = nw; sp.height = nh; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
+        ns = fKms->createSurface(fDev, &sp);
+        if (!ns) { FBLOG("fb%u: hot-plug createSurface(%ux%u) failed", fIndex, nw, nh); return; }
+        struct NvKmsKapiSurface *old = fSurf;
+        fSurf = ns; fFrontSurf = ns;
+        if (old && old != ns) fKms->destroySurface(fDev, old);
+        if (!fModeSet && fKva) {
+            volatile uint32_t *px = (volatile uint32_t *)fKva;
+            for (NvU64 i = 0; i < nsize / 4; i++) px[i] = 0x00000000;
+        }
+    }
+    fMode = best; fBootMode = best; fKmsMode = best; fHaveKmsMode = true;
+    fW = nw; fH = nh; fRasterW = nw; fRasterH = nh; fBootW = nw; fBootH = nh;
+    fPitch = npitch; fBootPitch = npitch; fSize = nsize;
+    fCurId = kModeId; fBootInDT = false; fCurTransform = 0; fTransform = 0;
+    fScan30 = false; fHdrActive = false; fCurShownKnown = false; fNeedsModePick = false;
+    {
+        const struct NvKmsKapiDisplayModeTimings &k5t = fMode.timings;
+        UInt32 k5[13] = { 0x4b350001u, k5t.pixelClockHz, k5t.hVisible, k5t.hSyncStart, k5t.hSyncEnd, k5t.hTotal, k5t.vVisible, k5t.vSyncStart,
+                          k5t.vSyncEnd, k5t.vTotal, k5t.refreshRate, k5t.flags.hSyncNeg ? 0u : 1u, k5t.flags.vSyncNeg ? 0u : 1u };
+        OSData *k5d = OSData::withBytes(k5, sizeof k5);
+        if (k5d) { setProperty("NVRMTiming", k5d); k5d->release(); }
+    }
+    publishTimingCaps();
+    publishStartupTiming();
+    publishFlipWait();
+    FBLOG("fb%u: hot-plug selected mode %ux%u @%u mHz pclk %u (fits %llu KB scanout)",
+          fIndex, fW, fH, fMode.timings.refreshRate, fMode.timings.pixelClockHz, (unsigned long long)(fMemBytes / 1024));
+}
+void NVRMNVDAFramebuffer::disconnectCleanup()
+{
+    if (OSAddAtomic(0, &fStopping)) return;
+    NVRMDisplayGate gate; if (!gate.valid()) return;
+    if (fModeSet) (void)headOff();
+    fModeSet = false;
+    fSubmissionSeen = false;
+    fSubmissionFaulted = false;
+    fCurShownKnown = false;
+    fNeedsModePick = true;
 }
 void NVRMNVDAFramebuffer::hotplugKick()
 {
@@ -1993,6 +2158,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     struct NvKmsKapiDynamicDisplayParams *dd = (struct NvKmsKapiDynamicDisplayParams *)IOMalloc(sizeof *dd);
     if (!dd) return;
     int added = 0;
+    bool edidRetry = false;
     NVRMNVDAFramebuffer *relight[16]; unsigned nrelight = 0;
     NVRMNVDAFramebuffer *notify[16]; unsigned nnotify = 0;
     IORecursiveLock *sl = startLock();
@@ -2033,6 +2199,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                 NVRMNVDAFramebuffer *fb = gFBs[f];
                 if (!fb || fb->fDisplay != handles[i]) continue;
                 if (!dd->connected) {
+                    fb->fEdidRetry = 0;
                     if (!fb->fDpyLost) {
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
@@ -2041,6 +2208,16 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
                 } else if (fb->fDpyLost || swapped) {
+                    // Smart TVs and some HDMI monitors raise HPD before their DDC/EDID responds ("Unable to read EDID").
+                    // Retry a few times before lighting the head so macOS sees the real EDID immediately.
+                    if (fb->fDpyLost && dd->edid.bufferSize < 128 && fb->fEdidRetry < 3) {
+                        fb->fEdidRetry++;
+                        edidRetry = true;
+                        FBLOG("hot-plug: display 0x%x connected on fb %u but EDID not ready yet (retry %u/3)",
+                              handles[i], fb->fIndex, fb->fEdidRetry);
+                        continue;
+                    }
+                    fb->fEdidRetry = 0;
                     if (fb->fDpyLost && kdpy >= 0) {
                         const struct nvrm_dpy_rec *r = &gDpy[kdpy];
                         fb->takeEdid(r->edid, r->edidSize);
@@ -2049,7 +2226,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         fb->fBlackLutDeadline = 0;
                         clock_interval_to_deadline(15000, kMillisecondScale, &fb->fBlackLutDeadline);
                     }
-                    if (swapped) fb->fEdidSwapped = true;
+                    if (swapped || fb->fNeedsModePick) fb->fEdidSwapped = true;
                     if (nrelight < sizeof relight / sizeof relight[0]) {
                         fb->retain(); relight[nrelight++] = fb;
                     }
@@ -2093,15 +2270,14 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
         if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
     if (sl) IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
+    if (edidRetry) hotplugKick();
     for (unsigned f = 0; f < nnotify; f++) {
+        notify[f]->disconnectCleanup();
         notify[f]->notifyConnectionChanged(500);
         notify[f]->release();
     }
     for (unsigned f = 0; f < nrelight; f++) {
         NVRMNVDAFramebuffer *fb = relight[f];
-        bool ok = !OSAddAtomic(0, &fb->fStopping) && !fb->fHeadSlept && fb->reflip();
-        FBLOG("hot-plug: display 0x%x is back (fb %u): head %u lit again -> ok %u rc %d",
-              fb->fDisplay, fb->fIndex, fb->fHead, (unsigned)ok, fb->fReflipRc);
         if (!OSAddAtomic(0, &fb->fStopping) && !fb->fDpyLost) {
             const bool swapped = fb->fEdidSwapped;
             fb->fEdidSwapped = false;
@@ -2112,8 +2288,15 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                 FBLOG("fb%u: reconnect has no readable EDID -- display-audio properties stay cleared", fb->fIndex);
             }
             fb->fRelightAudioValid = false;
-            fb->notifyConnectionChanged(500);
+            fb->syncModeForDisplay();
         }
+        bool ok = !OSAddAtomic(0, &fb->fStopping) && !fb->fDpyLost && !fb->fHeadSlept && fb->reflip();
+        if (ok) fb->fModeSet = true;
+        else fb->fSubmissionFaulted = false;
+        FBLOG("hot-plug: display 0x%x is back (fb %u): head %u lit again -> ok %u rc %d",
+              fb->fDisplay, fb->fIndex, fb->fHead, (unsigned)ok, fb->fReflipRc);
+        if (!OSAddAtomic(0, &fb->fStopping) && !fb->fDpyLost)
+            fb->notifyConnectionChanged(500);
         fb->release();
     }
     surroundCheck();
@@ -2452,7 +2635,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
             return NV_TRUE;
         }
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - submit0, &ns);
-        if (ns / 1000 >= kFlipStuckUs) break;
+        if (ns / 1000 >= (frame ? kFlipStuckUs : kFlipStuckUs * 10)) break;
     }
     flipFaultLog("submitted completion unavailable");
     fSubmissionFaulted = true; return NV_FALSE;
@@ -3083,6 +3266,10 @@ void NVRMNVDAFramebuffer::headProbeFire(thread_call_param_t p0, thread_call_para
 bool NVRMNVDAFramebuffer::applyMode()
 {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
+    if (fDpyLost) {
+        FBLOG("fb%u: applyMode skipped on disconnected port 0x%x (offline standby; waiting for hot-plug)", fIndex, fDisplay);
+        return false;
+    }
     if (fConsoleAperture) {
         FBLOG("applyMode: skipped (console aperture mode -- the GOP drives this panel)");
         fModeSet = true; return true;
@@ -3548,6 +3735,10 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
 {
     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
     if (fProxy) return (mode == kModeId && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    if (fDpyLost) {
+        FBLOG("fb%u setDisplayMode 0x%x ignored while disconnected", fIndex, (unsigned)mode);
+        return (mode == kModeId && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    }
     NVRMBoundedGate modeGate(kModeChangeGateMs);   // held to the end of the call; the inner gates are recursive
     if (!modeGate.held()) {
         FBLOG("fb%u setDisplayMode 0x%x: the display gate was not free in %u ms (another framebuffer is starting, relighting or "
@@ -5032,7 +5223,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
 {
-    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
+    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted || fDpyLost || !fModeSet) return false;
     if (mem) {
         const UInt64 bytes = gAllocations.size(mem, cookie);
         if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
@@ -5409,6 +5600,7 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
     if (awake) {
         // fHeadSlept is set by display sleep (DPMS) and by a GPU standby, so it is honoured with -nvrmnodpms too.
         if (!fHeadSlept) return true;
+        if (fDpyLost) { fHeadSlept = false; return true; }
         // On a system wake this framebuffer and NVRM are both power children of the GPU's PCI device and macOS may
         // wake either first: while NVRM has not resumed the GPU, never push to NVKMS here.
         // NVRM's "NVRMGpuPower" 1 lights the head once the GPU is back.
